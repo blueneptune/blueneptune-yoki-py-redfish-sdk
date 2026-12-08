@@ -6,7 +6,7 @@ import socket
 import pytest
 from sdk_primer import NetworkError
 
-from redfish_sdk import RedfishClient, collect_health, fetch_certificate
+from redfish_sdk import RedfishClient, collect_health, fetch_certificate, is_certificate_error
 from redfish_sdk.sim import SimulatedIdrac, serve
 
 
@@ -51,10 +51,11 @@ def test_another_servers_certificate_is_refused_before_sign_in(two_servers):
             pinned_certificate=pin_b,
             max_attempts=1,
         ) as bmc,
-        pytest.raises(NetworkError),
+        pytest.raises(NetworkError) as raised,
     ):
         bmc.root()
     assert sim_a.requests == before
+    assert is_certificate_error(raised.value)
 
 
 def test_self_signed_is_refused_without_a_pin(two_servers):
@@ -75,3 +76,23 @@ def test_ca_bundle_checks_the_chain(two_servers, tmp_path):
         f"https://127.0.0.1:{port_a}", username="blt", password="pw", ca_bundle=tmp_path / "a.pem"
     ) as bmc:
         assert bmc.root()["RedfishVersion"]
+
+
+def test_ca_as_text(two_servers, tmp_path):
+    (_, port_a, _), _ = two_servers
+    pem = (tmp_path / "a.pem").read_text()
+    with RedfishClient(
+        f"https://127.0.0.1:{port_a}", username="blt", password="pw", ca_certificates=pem
+    ) as bmc:
+        assert bmc.root()["RedfishVersion"]
+
+
+def test_unreachable_is_not_a_certificate_error():
+    with (
+        RedfishClient(
+            f"https://127.0.0.1:{free_port()}", username="blt", password="pw", max_attempts=1
+        ) as bmc,
+        pytest.raises(NetworkError) as raised,
+    ):
+        bmc.root()
+    assert not is_certificate_error(raised.value)

@@ -37,11 +37,16 @@ SERVICE_ROOT = "/redfish/v1"
 
 
 def tls_context(
-    *, ca_bundle: Path | None = None, pinned_certificate: str | None = None
+    *,
+    ca_bundle: Path | None = None,
+    ca_certificates: str | None = None,
+    pinned_certificate: str | None = None,
 ) -> ssl.SSLContext:
-    """The TLS context for one iDRAC; see the module's docstring."""
-    if ca_bundle is not None and pinned_certificate is not None:
-        raise ValueError("Give ca_bundle or pinned_certificate, not both.")
+    """The TLS context for one iDRAC; see the module's docstring.
+    `ca_certificates` is ca_bundle's content, PEM, for callers that keep
+    it as text."""
+    if sum(x is not None for x in (ca_bundle, ca_certificates, pinned_certificate)) > 1:
+        raise ValueError("Give one of ca_bundle, ca_certificates or pinned_certificate.")
     if pinned_certificate is not None:
         context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
         context.load_verify_locations(cadata=pinned_certificate)
@@ -52,6 +57,8 @@ def tls_context(
         context.verify_flags |= ssl.VERIFY_X509_PARTIAL_CHAIN
     elif ca_bundle is not None:
         context = ssl.create_default_context(cafile=str(ca_bundle))
+    elif ca_certificates is not None:
+        context = ssl.create_default_context(cadata=ca_certificates)
     else:
         context = ssl.create_default_context()
     # Python 3.13's strict mode rejects certificates without some
@@ -77,6 +84,7 @@ class RedfishClient:
         username: str,
         password: str,
         ca_bundle: Path | None = None,
+        ca_certificates: str | None = None,
         pinned_certificate: str | None = None,
         timeout: float = 30.0,
         max_attempts: int = 2,
@@ -84,7 +92,11 @@ class RedfishClient:
     ) -> None:
         self.base_url = base_url.rstrip("/")
         if transport is None:
-            context = tls_context(ca_bundle=ca_bundle, pinned_certificate=pinned_certificate)
+            context = tls_context(
+                ca_bundle=ca_bundle,
+                ca_certificates=ca_certificates,
+                pinned_certificate=pinned_certificate,
+            )
             transport = httpx.HTTPTransport(verify=context, retries=0)
         self._api = APIClient(
             base_url=self.base_url,
@@ -134,6 +146,22 @@ class RedfishClient:
 
     def root(self) -> dict[str, Any]:
         return self.get(SERVICE_ROOT)
+
+
+def is_certificate_error(error: BaseException) -> bool:
+    """Whether a failed request failed because the server's certificate
+    was not trusted (not pinned, wrong CA, expired, wrong name) - as
+    against the server being unreachable or refusing the sign-in."""
+    seen: set[int] = set()
+    node: BaseException | None = error
+    while node is not None and id(node) not in seen:
+        seen.add(id(node))
+        if isinstance(node, ssl.SSLCertVerificationError):
+            return True
+        if "CERTIFICATE_VERIFY_FAILED" in str(node):
+            return True
+        node = node.__cause__ or node.__context__
+    return False
 
 
 def link(resource: dict[str, Any] | None, *keys: str) -> str | None:
