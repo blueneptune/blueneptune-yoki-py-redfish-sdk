@@ -1,0 +1,55 @@
+[project]
+name = "redfish-sdk"
+version = "0.1.0"
+description = "A small, read-only SDK for server health over the DMTF Redfish API (Dell iDRAC 8, 9 and 10 first), with a simulator, built on sdk-primer-core."
+readme = "README.md"
+requires-python = ">=3.12"
+dependencies = [
+    "sdk-primer",
+    "httpx>=0.28.1",
+    "pydantic>=2.13.5",
+    "loguru>=0.7.3",
+    # Reading a fetched certificate's subject and dates, and making the
+    # simulator's self-signed certificates.
+    "cryptography>=44",
+]
+
+[project.scripts]
+redfish-probe = "redfish_sdk.probe:main"
+redfish-sim = "redfish_sdk.sim.server:main"
+
+[tool.uv.sources]
+# The transport underneath: retries, typed exceptions, request logging.
+sdk-primer = { git = "https://github.com/blueneptune/sdk-primer-core.git", tag = "v0.2.1" }
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/redfish_sdk"]
+
+[tool.hatch.metadata]
+# sdk-primer is a git dependency, not a PyPI one.
+allow-direct-references = true
+
+[dependency-groups]
+dev = [
+    "mypy>=2.3.1",
+    "pytest>=9.1.1",
+    "ruff>=0.16.8",
+]
+
+[tool.ruff]
+line-length = 100
+extend-exclude = ["*.md"]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B"]
+
+[tool.mypy]
+plugins = ["pydantic.mypy"]
+files = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
