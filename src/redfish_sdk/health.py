@@ -13,7 +13,15 @@ differ it reads what is there:
 - the event log (SEL): found through the manager's LogServices, or at
   Logs/Sel where older iDRAC8 firmware keeps it;
 - Dell's own rollups (Oem.Dell.DellSystem: StorageRollupStatus, ...)
-  where present, else the standard Memory and Processor summaries.
+  where present, else the standard Memory and Processor summaries;
+- power drawn: PowerControl on Chassis/Power, with its average, minimum
+  and maximum (iDRAC8, 9), or EnvironmentMetrics and each supply's
+  Metrics (iDRAC10);
+- where it is: the chassis's Redfish `Location`, else the iDRAC's
+  ServerTopology attributes (data centre, room, aisle, rack, slot);
+- storage enclosures (MD1400, ...): the external enclosures among the
+  chassis, with whatever parts and draw their iDRAC reports - standard
+  Power/Thermal resources, or Dell's links under Links.Oem.Dell.
 
 A part the service does not have is named in `missing`, and the rest of
 the report is still made: one older firmware should not hide all of it.
@@ -34,9 +42,13 @@ from .models import (
     Component,
     Controller,
     Drive,
+    Enclosure,
     HealthReport,
     Identity,
+    Location,
+    Power,
     Subsystem,
+    SupplyPower,
     Volume,
     health,
 )
@@ -139,7 +151,9 @@ class _Reader:
             return default
 
 
-def _system_and_manager(client: RedfishClient) -> tuple[dict[str, Any], dict[str, Any] | None]:
+def _system_and_manager(
+    client: RedfishClient,
+) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any] | None]:
     root = client.root()
     systems = link(root, "Systems") or f"{SERVICE_ROOT}/Systems"
     system = next(client.members(systems))
@@ -150,7 +164,7 @@ def _system_and_manager(client: RedfishClient) -> tuple[dict[str, Any], dict[str
     else:
         manager = client.find(manager_path)
     system["_redfish_version"] = root.get("RedfishVersion")
-    return system, manager
+    return root, system, manager
 
 
 def _identity(system: dict[str, Any], manager: dict[str, Any] | None) -> Identity:
@@ -346,6 +360,216 @@ def _power_cooling(client: RedfishClient, chassis: dict[str, Any]) -> list[Compo
     return legacy if legacy is not None else _subsystem_power_cooling(client, chassis)
 
 
+def _number(value: Any) -> float | None:
+    if isinstance(value, bool) or not isinstance(value, int | float):
+        return None
+    return float(value)
+
+
+def _reading(value: Any) -> float | None:
+    """A plain number, or iDRAC10's {"Reading": n}."""
+    return _number(value.get("Reading")) if isinstance(value, dict) else _number(value)
+
+
+def _text(value: Any) -> str | None:
+    return value.strip() if isinstance(value, str) and value.strip() else None
+
+
+def _power(client: RedfishClient, chassis: dict[str, Any]) -> Power:
+    """What a chassis draws. Raises KeyError if it reports nothing."""
+    power_path = link(chassis, "Power")
+    if power_path:
+        doc = client.get(power_path)
+        control = (doc.get("PowerControl") or [{}])[0]
+        metrics = control.get("PowerMetrics") or {}
+        supplies = [
+            SupplyPower(
+                name=p.get("Name", "Power supply"),
+                input_watts=_number(p.get("PowerInputWatts")),
+                output_watts=_number(p.get("LastPowerOutputWatts") or p.get("PowerOutputWatts")),
+                capacity_watts=_number(p.get("PowerCapacityWatts")),
+            )
+            for p in doc.get("PowerSupplies") or []
+        ]
+        interval = metrics.get("IntervalInMin")
+        found = Power(
+            consumed_watts=_number(control.get("PowerConsumedWatts")),
+            average_watts=_number(metrics.get("AverageConsumedWatts")),
+            min_watts=_number(metrics.get("MinConsumedWatts")),
+            max_watts=_number(metrics.get("MaxConsumedWatts")),
+            interval_minutes=interval if isinstance(interval, int) else None,
+            capacity_watts=_number(control.get("PowerCapacityWatts")),
+            supplies=supplies,
+        )
+    else:
+        supplies = []
+        subsystem_path = link(chassis, "PowerSubsystem")
+        subsystem = client.find(subsystem_path) if subsystem_path else None
+        supplies_path = link(subsystem, "PowerSupplies")
+        for p in client.members(supplies_path) if supplies_path else []:
+            metrics_path = link(p, "Metrics")
+            metrics = client.find(metrics_path) if metrics_path else None
+            supplies.append(
+                SupplyPower(
+                    name=p.get("Name", "Power supply"),
+                    input_watts=_reading((metrics or {}).get("InputPowerWatts")),
+                    output_watts=_reading((metrics or {}).get("OutputPowerWatts")),
+                    capacity_watts=_number(p.get("PowerCapacityWatts")),
+                )
+            )
+        env_path = link(chassis, "EnvironmentMetrics")
+        env = client.find(env_path) if env_path else None
+        consumed = _reading((env or {}).get("PowerWatts"))
+        sensors = link(chassis, "Sensors")
+        if consumed is None and sensors:
+            for sensor in client.members(sensors):
+                named = f"{sensor.get('Id', '')} {sensor.get('Name', '')}"
+                if sensor.get("ReadingType") == "Power" and "onsumption" in named:
+                    consumed = _number(sensor.get("Reading"))
+                    break
+        found = Power(
+            consumed_watts=consumed,
+            capacity_watts=_number((subsystem or {}).get("CapacityWatts")),
+            supplies=supplies,
+        )
+    if found.capacity_watts is None:
+        capacities = [s.capacity_watts for s in found.supplies if s.capacity_watts]
+        # Redundant supplies: one can carry the server, so the largest one.
+        found.capacity_watts = max(capacities) if capacities else None
+    if found.consumed_watts is None and not any(s.input_watts for s in found.supplies):
+        raise KeyError("no power readings")
+    return found
+
+
+TOPOLOGY = f"{SERVICE_ROOT}/Managers/System.Embedded.1/Attributes"
+
+
+def _location(client: RedfishClient, chassis: dict[str, Any] | None) -> Location:
+    """Where the server is, if anyone told its iDRAC. Often nothing:
+    never a missing part."""
+    where = (chassis or {}).get("Location") or {}
+    placement = where.get("Placement") or {}
+    postal = where.get("PostalAddress") or {}
+    offset = placement.get("RackOffset")
+    found = Location(
+        room=_text(postal.get("Room")) or _text(postal.get("Building")),
+        row=_text(placement.get("Row")),
+        rack=_text(placement.get("Rack")),
+        rack_offset=offset if isinstance(offset, int) and not isinstance(offset, bool) else None,
+    )
+    if found.label:
+        return found
+    # iDRAC9: Server Topology (iDRAC Settings > Settings > Server topology).
+    try:
+        attributes = (client.find(TOPOLOGY) or {}).get("Attributes") or {}
+    except Exception as e:  # noqa: BLE001 - location is a nicety; never fail a check on it
+        logger.debug("{}: no server topology: {}", client.base_url, e)
+        return found
+    slot = attributes.get("ServerTopology.1.RackSlot")
+    room = _text(attributes.get("ServerTopology.1.RoomName"))
+    centre = _text(attributes.get("ServerTopology.1.DataCenterName"))
+    return Location(
+        room=" ".join(p for p in (centre, room) if p) or None,
+        row=_text(attributes.get("ServerTopology.1.AisleName")),
+        rack=_text(attributes.get("ServerTopology.1.RackName")),
+        rack_offset=slot if isinstance(slot, int) and slot > 0 else None,
+    )
+
+
+def _part_kind(resource: dict[str, Any]) -> str:
+    named = f"{resource.get('@odata.type', '')} {resource.get('Name', '')} {resource.get('Id', '')}"
+    lowered = named.lower()
+    if "power" in lowered or "psu" in lowered:
+        return "power_supply"
+    if "fan" in lowered:
+        return "fan"
+    if "temp" in lowered:
+        return "temperature"
+    return "module"
+
+
+def _enclosure_parts(client: RedfishClient, enclosure: dict[str, Any]) -> list[Component]:
+    """An enclosure's own parts: through the standard Power and Thermal
+    (or PowerSubsystem and ThermalSubsystem) resources where it has them,
+    and through Dell's links under Links.Oem.Dell (power supplies, fans,
+    temperature sensors, enclosure management modules)."""
+    found: list[Component] = []
+    if any(link(enclosure, k) for k in ("Power", "Thermal", "PowerSubsystem", "ThermalSubsystem")):
+        try:
+            found += _power_cooling(client, enclosure)
+        except (KeyError, NotFoundError):
+            pass
+    dell = ((enclosure.get("Links") or {}).get("Oem") or {}).get("Dell") or {}
+    refs: list[str] = []
+    for value in dell.values():
+        for item in value if isinstance(value, list) else [value]:
+            if isinstance(item, dict) and isinstance(item.get("@odata.id"), str):
+                refs.append(item["@odata.id"])
+    seen = {c.name for c in found}
+    for ref in refs:
+        resource = client.find(ref)
+        if resource is None:
+            continue
+        items = list(client.members(ref)) if "Members" in resource else [resource]
+        for part in items:
+            name = part.get("Name") or part.get("Id")
+            if not name or name in seen or "Status" not in part:
+                continue
+            seen.add(name)
+            value, state = _status(part)
+            kind = _part_kind(part)
+            reading = _number(part.get("Reading") or part.get("ReadingCelsius"))
+            found.append(
+                Component(
+                    kind=kind,  # type: ignore[arg-type]
+                    name=name,
+                    health=value,
+                    state=state,
+                    reading=reading,
+                    unit={"fan": "RPM", "temperature": "Cel"}.get(kind) if reading else None,
+                )
+            )
+    return found
+
+
+def _enclosures(client: RedfishClient, root: dict[str, Any]) -> list[Enclosure]:
+    """The external storage enclosures among the service's chassis."""
+    chassis_path = link(root, "Chassis")
+    if chassis_path is None:
+        return []
+    found = []
+    for c in client.members(chassis_path):
+        cid = c.get("Id", "")
+        if "Enclosure.Internal" in cid:
+            continue
+        if c.get("ChassisType") != "StorageEnclosure" and "Enclosure.External" not in cid:
+            continue
+        dell = (c.get("Oem") or {}).get("Dell") or {}
+        dell = dell.get("DellEnclosure") or dell.get("DellChassisEnclosure") or {}
+        value, state = _status(c)
+        try:
+            power = _power(client, c) if link(c, "Power") or link(c, "PowerSubsystem") else None
+        except (KeyError, NotFoundError):
+            power = None
+        drives = (c.get("Links") or {}).get("Drives")
+        found.append(
+            Enclosure(
+                id=cid,
+                name=c.get("Name") or cid,
+                model=c.get("Model") or dell.get("Model"),
+                service_tag=c.get("SKU") or dell.get("ServiceTag"),
+                serial_number=c.get("SerialNumber"),
+                health=value,
+                state=state,
+                controller=cid.split(":", 1)[1] if ":" in cid else None,
+                drive_count=len(drives) if isinstance(drives, list) else None,
+                components=_enclosure_parts(client, c),
+                power=power,
+            )
+        )
+    return found
+
+
 def _conditions(*resources: dict[str, Any] | None) -> list[Alert]:
     seen, found = set(), []
     for r in resources:
@@ -379,21 +603,27 @@ def collect_health(client: RedfishClient) -> HealthReport:
     """One server's HealthReport. Raises only if the service root or the
     system cannot be read (bad address, sign-in refused, not Redfish);
     any other missing part is noted in `missing`."""
-    system, manager = _system_and_manager(client)
-    reader = _Reader(client)
-    chassis_path = _first(system, "Links", "Chassis")
-    chassis = reader.part("chassis", lambda: client.get(chassis_path or ""), None)
-    overall, _ = _status(system)
-    return HealthReport(
-        read_at=datetime.now(UTC),
-        identity=_identity(system, manager),
-        health=overall,
-        subsystems=_subsystems(system),
-        controllers=reader.part("storage", lambda: _controllers(client, system), []),
-        components=reader.part("power and cooling", lambda: _power_cooling(client, chassis), [])
-        if chassis
-        else [],
-        active_alerts=_conditions(system, chassis),
-        log=reader.part("event log", lambda: _log(client, manager), []),
-        missing=reader.missing,
-    )
+    with client.caching():
+        root, system, manager = _system_and_manager(client)
+        reader = _Reader(client)
+        chassis_path = _first(system, "Links", "Chassis")
+        chassis = reader.part("chassis", lambda: client.get(chassis_path or ""), None)
+        overall, _ = _status(system)
+        return HealthReport(
+            read_at=datetime.now(UTC),
+            identity=_identity(system, manager),
+            location=_location(client, chassis),
+            health=overall,
+            subsystems=_subsystems(system),
+            controllers=reader.part("storage", lambda: _controllers(client, system), []),
+            components=reader.part("power and cooling", lambda: _power_cooling(client, chassis), [])
+            if chassis
+            else [],
+            power=reader.part("power drawn", lambda: _power(client, chassis), None)
+            if chassis
+            else None,
+            enclosures=reader.part("enclosures", lambda: _enclosures(client, root), []),
+            active_alerts=_conditions(system, chassis),
+            log=reader.part("event log", lambda: _log(client, manager), []),
+            missing=reader.missing,
+        )

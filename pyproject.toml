@@ -1,6 +1,6 @@
 [project]
 name = "redfish-sdk"
-version = "0.1.0"
+version = "0.2.0"
 description = "A small, read-only SDK for server health over the DMTF Redfish API (Dell iDRAC 8, 9 and 10 first), with a simulator, built on sdk-primer-core."
 readme = "README.md"
 requires-python = ">=3.12"

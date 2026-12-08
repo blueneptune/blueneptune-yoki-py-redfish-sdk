@@ -27,6 +27,7 @@ from __future__ import annotations
 
 import ssl
 from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
@@ -106,6 +107,17 @@ class RedfishClient:
             max_attempts=max_attempts,
             transport=transport,
         )
+        self._cache: dict[str, dict[str, Any]] | None = None
+
+    @contextmanager
+    def caching(self) -> Iterator[None]:
+        """Within it, each resource is read once: one health check reads
+        a chassis's Power for both its supplies and its draw."""
+        self._cache = {}
+        try:
+            yield
+        finally:
+            self._cache = None
 
     def __enter__(self) -> RedfishClient:
         return self
@@ -120,9 +132,13 @@ class RedfishClient:
         """One resource, by its @odata.id (or a path under /redfish/v1)."""
         if not path.startswith("/"):
             path = f"{SERVICE_ROOT}/{path}"
+        if self._cache is not None and path in self._cache:
+            return self._cache[path]
         data = self._api.get(path).json()
         if not isinstance(data, dict):
             raise ValueError(f"{path} did not answer with a JSON object")
+        if self._cache is not None:
+            self._cache[path] = data
         return data
 
     def find(self, path: str) -> dict[str, Any] | None:

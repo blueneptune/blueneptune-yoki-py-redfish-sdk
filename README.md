@@ -5,7 +5,7 @@ A small, read-only SDK for **server health over Redfish**, built on
 out like the NetBackup, Commvault and Rubrik SDKs. Dell iDRAC 8, 9 and 10
 first; the Redfish parts are standard, so HPE iLO or Lenovo XCC can follow.
 
-The repository is `yoki-py-redfish-sdk`; the package is `redfish-sdk`,
+The repository is `blueneptune-yoki-py-redfish-sdk`; the package is `redfish-sdk`,
 imported as `redfish_sdk`.
 
 > **Status: written from the DMTF Redfish schemas and Dell's iDRAC
@@ -34,6 +34,9 @@ for problem in report.problems:          # worst first
 | `subsystems` | Dell's rollups (storage, power supplies, fans, temperatures, memory, ...) |
 | `controllers` | each storage controller with its drives (health, RAID status, predicted failure, SSD life left) and virtual disks |
 | `components` | power supplies, fans, temperatures |
+| `power` | what it draws now; the average, minimum and maximum over the iDRAC's window (iDRAC8, 9); each supply's input and output watts; what the supplies can deliver |
+| `location` | room, row, rack and U, if the iDRAC was told (`label`: "DC1, row 3, rack R12, U20") |
+| `enclosures` | storage enclosures cabled to its controllers (MD1400, ...): health, the controller, drive count, power supplies, fans, temperatures, management modules, and its draw if reported |
 | `active_alerts` | what the server reports as wrong now (Redfish `Conditions`: iDRAC9 recent firmware and iDRAC10) |
 | `log` | the latest warning and critical entries in the system event log |
 | `missing` | parts this iDRAC could not report - the rest is still read |
@@ -47,6 +50,13 @@ for problem in report.problems:          # worst first
 | Active alerts | none - the event log only | `Status.Conditions` | `Status.Conditions` |
 | Event log | `Managers/iDRAC.Embedded.1/Logs/Sel` | `LogServices/Sel/Entries` | same |
 | Dell rollups | none (Memory, Processor summaries) | `Oem.Dell.DellSystem` | same |
+| Power drawn | `Power` → `PowerControl` (with `PowerMetrics`) | same | `EnvironmentMetrics.PowerWatts`, each supply's `Metrics` |
+| Location | - | Server Topology attributes, or `Chassis.Location` | `Chassis.Location` |
+| Enclosures | among `Chassis`; parts under `Links.Oem.Dell` | same | among `Chassis`; standard parts |
+
+**Not yet checked on real hardware:** how an MD1400 appears. As far
+as Dell documents it, an MD1400's iDRAC view has its health and parts
+but no power reading; `enclosures[].power` stays None if so.
 
 iDRAC8 needs firmware 2.40 or later for Redfish at all; 2.60 or later
 for the storage parts.
@@ -88,13 +98,16 @@ with its own self-signed certificate:
 redfish-sim --fleet --port 8441 --password demo
 ```
 
-starts eight: a healthy iDRAC8, 9 and 10, and one each of a failed
-drive with a degraded virtual disk, a predicted drive failure and a
-worn SSD, a failed power supply, a slow fan, and a failed controller
-battery. Or one at a time:
+starts nine: a healthy iDRAC8, 9 (with an MD1400) and 10, and one
+each of a failed drive with a degraded virtual disk, a predicted drive
+failure and a worn SSD, a failed power supply, a slow fan, a failed
+controller battery, and an MD1400 with a failed power supply. Each
+draws power along a day's curve and sits in one of two racks. Or one
+at a time:
 
 ```
 redfish-sim --generation idrac10 --scenario psu_failed --port 8443
+redfish-sim --generation idrac9 --enclosure --port 8444
 ```
 
 In tests, without sockets:

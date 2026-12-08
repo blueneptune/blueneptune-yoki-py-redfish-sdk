@@ -58,6 +58,31 @@ def _health(args: argparse.Namespace) -> int:
         f"firmware {i.manager_firmware}, power {i.power_state}"
     )
     print(f"health: {report.health}   storage: {report.storage_health}")
+    if report.location.label:
+        print(f"location: {report.location.label}")
+    if report.power:
+        pw = report.power
+        window = (
+            f"  (last {pw.interval_minutes} min: min {pw.min_watts:g} / avg "
+            f"{pw.average_watts:g} / max {pw.max_watts:g} W)"
+            if pw.interval_minutes and None not in (pw.min_watts, pw.average_watts, pw.max_watts)
+            else ""
+        )
+        now = f"{pw.consumed_watts:g} W" if pw.consumed_watts is not None else "unknown"
+        print(f"power: {now}{window}")
+        for supply in pw.supplies:
+            watts = [
+                f"{label} {value:g} W"
+                for label, value in (("in", supply.input_watts), ("out", supply.output_watts))
+                if value is not None
+            ]
+            print(f"  {supply.name}: {', '.join(watts) or 'no reading'}")
+    for e in report.enclosures:
+        draw = f", {e.power.consumed_watts:g} W" if e.power and e.power.consumed_watts else ""
+        print(
+            f"enclosure: {e.model or ''} {e.name} on {e.controller}: {e.health}, "
+            f"{e.drive_count} drives, {len(e.components)} parts{draw}"
+        )
     if uses_default_credentials(args.username, password):
         print("WARNING: this iDRAC uses Dell's factory credentials - change them")
     for p in report.problems:
