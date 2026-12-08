@@ -12,6 +12,15 @@ the differences health.py has to cope with:
 - iDRAC10 (17G, firmware 1.x): no Power or Thermal - PowerSubsystem,
   ThermalSubsystem and Sensors instead; Conditions.
 
+Power drawn follows the time of day (refresh_power, on every request),
+so a check every 15 minutes draws a curve. iDRAC9 keeps its location in
+the Server Topology attributes, iDRAC10 in the chassis's Location;
+iDRAC8 has none. An MD1400 (`enclosure=True`) hangs off a PERC H840:
+its twelve drives under that controller, the enclosure among the
+chassis with its parts linked under Links.Oem.Dell (iDRAC8, 9) or in
+PowerSubsystem and ThermalSubsystem (iDRAC10), and no power reading.
+**How a real MD1400 appears is to be checked against a real iDRAC.**
+
 Every tree is plain JSON keyed by path: easy to read, easy to change in
 a test.
 """
@@ -19,6 +28,7 @@ a test.
 from __future__ import annotations
 
 import copy
+import math
 from datetime import UTC, datetime, timedelta
 from typing import Any, Literal
 
@@ -32,6 +42,7 @@ SCENARIOS = {
     "psu_failed": "Power supply 2 has lost input power; redundancy is lost.",
     "fan_warning": "A fan runs below its warning threshold.",
     "controller_critical": "The PERC's battery has failed.",
+    "enclosure_psu_failed": "An MD1400's power supply 2 has failed (adds the MD1400).",
 }
 
 R = "/redfish/v1"
@@ -40,6 +51,13 @@ CH = f"{R}/Chassis/System.Embedded.1"
 MGR = f"{R}/Managers/iDRAC.Embedded.1"
 RAID = "RAID.Integrated.1-1"
 BOSS = "AHCI.Slot.6-1"
+H840 = "RAID.Slot.3-1"
+ENC = f"Enclosure.External.0-0:{H840}"
+ENC_PATH = f"{R}/Chassis/{ENC}"
+BACKPLANE = f"Enclosure.Internal.0-1:{RAID}"
+TOPOLOGY = f"{R}/Managers/System.Embedded.1/Attributes"
+# What each generation's server draws at its quietest, in watts.
+_BASE_WATTS = {"idrac8": 290, "idrac9": 410, "idrac10": 520}
 
 _PROFILE = {
     "idrac8": {
@@ -91,14 +109,17 @@ def build(
     *,
     name: str = "sim01",
     service_tag: str = "SIM0001",
+    enclosure: bool = False,
     now: datetime | None = None,
 ) -> dict[str, dict[str, Any]]:
-    """The tree for one simulated server: {path: resource}."""
+    """The tree for one simulated server: {path: resource}. With
+    `enclosure`, an MD1400 is cabled to it."""
     if generation not in _PROFILE:
         raise ValueError(f"generation must be one of {', '.join(GENERATIONS)}")
     if scenario not in SCENARIOS:
         raise ValueError(f"scenario must be one of {', '.join(SCENARIOS)}")
     now = now or datetime.now(UTC).replace(microsecond=0)
+    enclosure = enclosure or scenario == "enclosure_psu_failed"
     p = _PROFILE[generation]
     t: dict[str, dict[str, Any]] = {}
 
@@ -113,7 +134,15 @@ def build(
         "Managers": _ref(f"{R}/Managers"),
     }
     t[f"{R}/Systems"] = _collection(f"{R}/Systems", [SYS])
-    t[f"{R}/Chassis"] = _collection(f"{R}/Chassis", [CH])
+    chassis = [CH, f"{R}/Chassis/{BACKPLANE}"] + ([ENC_PATH] if enclosure else [])
+    t[f"{R}/Chassis"] = _collection(f"{R}/Chassis", chassis)
+    t[f"{R}/Chassis/{BACKPLANE}"] = {
+        "@odata.id": f"{R}/Chassis/{BACKPLANE}",
+        "Id": BACKPLANE,
+        "Name": "BP_PSV 0:1",
+        "ChassisType": "Enclosure",
+        "Status": _ok(),
+    }
     t[f"{R}/Managers"] = _collection(f"{R}/Managers", [MGR])
 
     rollups = {
@@ -227,6 +256,8 @@ def build(
             "Status": _ok(),
         }
     t[f"{SYS}/Storage/{BOSS}/Volumes"] = _collection(f"{SYS}/Storage/{BOSS}/Volumes", [])
+    if enclosure:
+        _md1400(t, generation)
 
     # Chassis, power and cooling.
     t[CH] = {
@@ -319,6 +350,20 @@ def build(
             ],
         }
 
+    if generation == "idrac10":
+        t[CH]["EnvironmentMetrics"] = _ref(f"{CH}/EnvironmentMetrics")
+        t[f"{CH}/EnvironmentMetrics"] = {"@odata.id": f"{CH}/EnvironmentMetrics"}
+        t[f"{CH}/PowerSubsystem"]["CapacityWatts"] = 1400
+        for key, _ in psus:
+            supply = f"{CH}/PowerSubsystem/PowerSupplies/{key}"
+            t[supply]["Metrics"] = _ref(f"{supply}/Metrics")
+            t[f"{supply}/Metrics"] = {"@odata.id": f"{supply}/Metrics"}
+    else:
+        t[f"{CH}/Power"]["PowerControl"] = [
+            {"MemberId": "PowerControl", "Name": "System Power Control", "PowerCapacityWatts": 1100}
+        ]
+    _locate(t, generation, service_tag)
+
     # Manager and event log.
     t[MGR] = {
         "@odata.id": MGR,
@@ -333,6 +378,7 @@ def build(
         _entry(2, "OK", "RAC0182", "The iDRAC firmware was rebooted.", now - timedelta(days=12)),
     ]
     _apply(t, generation, scenario, sel_entries, now)
+    refresh_power(t, generation, service_tag, now)
     if generation == "idrac8":
         # iDRAC8 firmware gives the service tag under Oem but none of
         # iDRAC9's rollups: health.py falls back to the summaries.
@@ -369,6 +415,240 @@ def build(
             "Members": [e | {"@odata.id": f"{entries}/{e['Id']}"} for e in sel_entries],
         }
     return t
+
+
+def _locate(t: dict[str, dict[str, Any]], generation: Generation, service_tag: str) -> None:
+    """Two racks, servers stacked from U2 up, by service tag."""
+    n = int("".join(c for c in service_tag if c.isdigit()) or "1")
+    rack, slot = f"R{(n - 1) % 2 + 1:02d}", 2 + 3 * ((n - 1) // 2)
+    if generation == "idrac9":
+        t[TOPOLOGY] = {
+            "@odata.id": TOPOLOGY,
+            "Id": "SystemAttributes",
+            "Attributes": {
+                "ServerTopology.1.DataCenterName": "DC1",
+                "ServerTopology.1.RoomName": "Hall 2",
+                "ServerTopology.1.AisleName": "3",
+                "ServerTopology.1.RackName": rack,
+                "ServerTopology.1.RackSlot": slot,
+                "ServerTopology.1.SizeOfManagedSystemInU": 2,
+            },
+        }
+    elif generation == "idrac10":
+        t[CH]["Location"] = {
+            "Placement": {
+                "Row": "3",
+                "Rack": rack,
+                "RackOffset": slot,
+                "RackOffsetUnits": "EIA_310",
+            },
+            "PostalAddress": {"Room": "DC1 Hall 2"},
+        }
+
+
+def draw(generation: Generation, service_tag: str, now: datetime) -> int:
+    """What the server draws at `now`: its base, a part of its own, a
+    day's curve (quietest at 03:00, busiest at 15:00), and some jitter."""
+    seed = sum(ord(c) for c in service_tag)
+    hour = now.hour + now.minute / 60
+    day = (1 - math.cos((hour - 3) / 24 * 2 * math.pi)) / 2
+    jitter = (seed * 7 + now.minute * 13 + now.hour * 5) % 17
+    return round(_BASE_WATTS[generation] + seed % 45 + 140 * day + jitter)
+
+
+def refresh_power(
+    t: dict[str, dict[str, Any]], generation: Generation, service_tag: str, now: datetime
+) -> None:
+    """Put the draw at `now` into tree t, split across its supplies - all
+    of it on PS1 if PS2 has failed."""
+    watts = draw(generation, service_tag, now)
+    if generation == "idrac10":
+        t[f"{CH}/EnvironmentMetrics"]["PowerWatts"] = {"Reading": watts}
+        supplies = [
+            t[f"{CH}/PowerSubsystem/PowerSupplies/{key}"] for key in ("PSU.Slot.1", "PSU.Slot.2")
+        ]
+    else:
+        control = t[f"{CH}/Power"]["PowerControl"][0]
+        control["PowerConsumedWatts"] = watts
+        control["PowerMetrics"] = {
+            "IntervalInMin": 60,
+            "MinConsumedWatts": watts - 22,
+            "MaxConsumedWatts": watts + 37,
+            "AverageConsumedWatts": watts - 6,
+        }
+        supplies = t[f"{CH}/Power"]["PowerSupplies"]
+    working = [s for s in supplies if (s.get("Status") or {}).get("Health") != "Critical"]
+    for supply in supplies:
+        share = watts / len(working) if supply in working else 0
+        if generation == "idrac10":
+            t[supply["Metrics"]["@odata.id"]] |= {
+                "InputPowerWatts": {"Reading": round(share * 1.06)},
+                "OutputPowerWatts": {"Reading": round(share)},
+            }
+        else:
+            supply["PowerInputWatts"] = round(share * 1.06)
+            supply["LastPowerOutputWatts"] = round(share)
+
+
+def _md1400(t: dict[str, dict[str, Any]], generation: Generation) -> None:
+    """A PERC H840 with an MD1400 of twelve drives in one RAID 6."""
+    storage = t[f"{SYS}/Storage"]
+    storage["Members"].append(_ref(f"{SYS}/Storage/{H840}"))
+    storage["Members@odata.count"] = len(storage["Members"])
+    drives = [f"Disk.Bay.{i}:Enclosure.External.0-0:{H840}" for i in range(12)]
+    t[f"{SYS}/Storage/{H840}"] = {
+        "@odata.id": f"{SYS}/Storage/{H840}",
+        "Id": H840,
+        "Name": "PERC H840 Adapter",
+        "Status": {"Health": "OK", "HealthRollup": "OK", "State": "Enabled"},
+        "StorageControllers": [
+            {
+                "Name": "PERC H840 Adapter",
+                "Model": "PERC H840 Adapter",
+                "FirmwareVersion": "51.16.0-4076",
+                "Status": _ok(),
+            }
+        ],
+        "Drives": [_ref(f"{SYS}/Storage/{H840}/Drives/{d}") for d in drives],
+        "Volumes": _ref(f"{SYS}/Storage/{H840}/Volumes"),
+        "Links": {"Enclosures": [_ref(ENC_PATH)]},
+    }
+    for i, d in enumerate(drives):
+        t[f"{SYS}/Storage/{H840}/Drives/{d}"] = {
+            "@odata.id": f"{SYS}/Storage/{H840}/Drives/{d}",
+            "Id": d,
+            "Name": f"Physical Disk 1:0:{i}",
+            "Model": "ST8000NM014A",
+            "MediaType": "HDD",
+            "Protocol": "SAS",
+            "CapacityBytes": 7999999721472,
+            "SerialNumber": f"ZA1{i:02d}MDX",
+            "FailurePredicted": False,
+            "Status": _ok(),
+            "Oem": {"Dell": {"DellPhysicalDisk": {"RaidStatus": "Online"}}},
+        }
+    vd = f"Disk.Virtual.0:{H840}"
+    t[f"{SYS}/Storage/{H840}/Volumes"] = _collection(
+        f"{SYS}/Storage/{H840}/Volumes", [f"{SYS}/Storage/{H840}/Volumes/{vd}"]
+    )
+    t[f"{SYS}/Storage/{H840}/Volumes/{vd}"] = {
+        "@odata.id": f"{SYS}/Storage/{H840}/Volumes/{vd}",
+        "Id": vd,
+        "Name": "Archive",
+        "RAIDType": "RAID6",
+        "CapacityBytes": 79999997214720,
+        "Status": _ok(),
+        "Oem": {"Dell": {"DellVolume": {"RaidStatus": "Online"}}},
+    }
+    t[ENC_PATH] = {
+        "@odata.id": ENC_PATH,
+        "Id": ENC,
+        "Name": "Enclosure.External.0-0",
+        "ChassisType": "StorageEnclosure",
+        "Manufacturer": "DELL",
+        "Model": "MD1400",
+        "SKU": "SIMENC1",
+        "SerialNumber": "CNSIMENC1",
+        "Status": {"Health": "OK", "HealthRollup": "OK", "State": "Enabled"},
+        "Links": {"Drives": [_ref(f"{SYS}/Storage/{H840}/Drives/{d}") for d in drives]},
+    }
+    psus = [("PSU.Embedded.0", "PSU 1"), ("PSU.Embedded.1", "PSU 2")]
+    fans = [("Fan.Embedded.0", "Fan 1"), ("Fan.Embedded.1", "Fan 2")]
+    if generation == "idrac10":
+        t[ENC_PATH] |= {
+            "PowerSubsystem": _ref(f"{ENC_PATH}/PowerSubsystem"),
+            "ThermalSubsystem": _ref(f"{ENC_PATH}/ThermalSubsystem"),
+        }
+        supplies = f"{ENC_PATH}/PowerSubsystem/PowerSupplies"
+        t[f"{ENC_PATH}/PowerSubsystem"] = {
+            "@odata.id": f"{ENC_PATH}/PowerSubsystem",
+            "PowerSupplies": _ref(supplies),
+        }
+        t[supplies] = _collection(supplies, [f"{supplies}/{k}" for k, _ in psus])
+        for k, n in psus:
+            t[f"{supplies}/{k}"] = {
+                "@odata.id": f"{supplies}/{k}",
+                "Id": k,
+                "Name": n,
+                "PowerCapacityWatts": 600,
+                "Status": _ok(),
+            }
+        fan_path = f"{ENC_PATH}/ThermalSubsystem/Fans"
+        t[f"{ENC_PATH}/ThermalSubsystem"] = {
+            "@odata.id": f"{ENC_PATH}/ThermalSubsystem",
+            "Fans": _ref(fan_path),
+        }
+        t[fan_path] = _collection(fan_path, [f"{fan_path}/{k}" for k, _ in fans])
+        for k, n in fans:
+            t[f"{fan_path}/{k}"] = {
+                "@odata.id": f"{fan_path}/{k}",
+                "Id": k,
+                "Name": n,
+                "SpeedPercent": {"Reading": 30, "SpeedRPM": 5400},
+                "Status": _ok(),
+            }
+        return
+    oem = f"{ENC_PATH}/Oem/Dell"
+    parts: dict[str, list[tuple[str, dict[str, Any]]]] = {
+        "DellEnclosurePowerSupplies": [
+            (
+                f"{oem}/DellEnclosurePowerSupplies/{k}",
+                {
+                    "Name": n,
+                    "@odata.type": _dell_type("DellEnclosurePowerSupply"),
+                },
+            )
+            for k, n in psus
+        ],
+        "DellEnclosureFanSensors": [
+            (
+                f"{oem}/DellEnclosureFanSensors/{k}",
+                {
+                    "Name": n,
+                    "Reading": 5400,
+                    "@odata.type": _dell_type("DellEnclosureFanSensor"),
+                },
+            )
+            for k, n in fans
+        ],
+        "DellEnclosureTemperatureSensors": [
+            (
+                f"{oem}/DellEnclosureTemperatureSensors/Temp.0",
+                {
+                    "Name": "Enclosure Temp",
+                    "Reading": 27,
+                    "@odata.type": _dell_type("DellEnclosureTemperatureSensor"),
+                },
+            )
+        ],
+        "DellEnclosureEMMCollection": [
+            (
+                f"{oem}/DellEnclosureEMMs/EMM.0",
+                {"Name": "EMM 0", "@odata.type": _dell_type("DellEnclosureEMM")},
+            ),
+            (
+                f"{oem}/DellEnclosureEMMs/EMM.1",
+                {"Name": "EMM 1", "@odata.type": _dell_type("DellEnclosureEMM")},
+            ),
+        ],
+    }
+    t[ENC_PATH]["Links"]["Oem"] = {
+        "Dell": {k: [_ref(path) for path, _ in v] for k, v in parts.items()}
+    }
+    for items in parts.values():
+        for path, body in items:
+            t[path] = {"@odata.id": path, "Id": path.rsplit("/", 1)[-1], "Status": _ok(), **body}
+
+
+def _dell_type(name: str) -> str:
+    return f"#{name}.v1_0_0.{name}"
+
+
+def enclosure_psu(generation: Generation) -> str:
+    """The path of the MD1400's second power supply."""
+    if generation == "idrac10":
+        return f"{ENC_PATH}/PowerSubsystem/PowerSupplies/PSU.Embedded.1"
+    return f"{ENC_PATH}/Oem/Dell/DellEnclosurePowerSupplies/PSU.Embedded.1"
 
 
 def _entry(n: int, severity: str, message_id: str, message: str, at: datetime) -> dict[str, Any]:
@@ -479,6 +759,17 @@ def _apply(
             "PSRollupStatus",
             "PSU0003",
             "The power input for power supply 2 is lost.",
+        )
+    elif scenario == "enclosure_psu_failed":
+        _worsen(t[enclosure_psu(generation)], "Critical")
+        _worsen(t[ENC_PATH], "Critical")
+        _worsen(t[f"{SYS}/Storage/{H840}"], "Warning")
+        fault(
+            enclosure_psu(generation),
+            "Critical",
+            "StorageRollupStatus",
+            "ENC40",
+            "Power supply 2 in enclosure 0 on RAID Controller in Slot 3 has failed.",
         )
     elif scenario == "fan_warning":
         path = f"{CH}/ThermalSubsystem/Fans/Fan.Embedded.3" if generation == "idrac10" else None

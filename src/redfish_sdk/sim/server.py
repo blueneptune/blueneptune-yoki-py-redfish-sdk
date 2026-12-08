@@ -12,6 +12,7 @@ own self-signed certificate (as Dell's factory ones are):
 
     redfish-sim --port 8441 --fleet
     redfish-sim --port 8443 --generation idrac9 --scenario psu_failed
+    redfish-sim --port 8443 --generation idrac9 --enclosure   # with an MD1400
 
 The fleet's devices, ports and credentials are printed at start. Read
 only: anything but GET answers 405.
@@ -27,6 +28,7 @@ import json
 import secrets
 import ssl
 import threading
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -34,7 +36,11 @@ from typing import Any
 
 import httpx
 
-from .model import GENERATIONS, SCENARIOS, Generation, build
+from .model import GENERATIONS, SCENARIOS, Generation, build, refresh_power
+
+
+def _now() -> dt.datetime:
+    return dt.datetime.now(dt.UTC).replace(microsecond=0)
 
 
 def _error(status: int, message: str) -> tuple[int, dict[str, Any]]:
@@ -49,12 +55,19 @@ class SimulatedIdrac:
     password: str = field(default_factory=lambda: secrets.token_urlsafe(12))
     name: str = "sim01"
     service_tag: str = "SIM0001"
+    enclosure: bool = False
+    clock: Callable[[], dt.datetime] = _now
     tree: dict[str, dict[str, Any]] = field(init=False)
     requests: int = field(default=0, init=False)
 
     def __post_init__(self) -> None:
         self.tree = build(
-            self.generation, self.scenario, name=self.name, service_tag=self.service_tag
+            self.generation,
+            self.scenario,
+            name=self.name,
+            service_tag=self.service_tag,
+            enclosure=self.enclosure,
+            now=self.clock(),
         )
 
     def answer(self, method: str, path: str, authorization: str | None) -> tuple[int, Any]:
@@ -71,6 +84,7 @@ class SimulatedIdrac:
             )
         if method != "GET":
             return _error(405, "This simulator is read-only.")
+        refresh_power(self.tree, self.generation, self.service_tag, self.clock())
         resource = self.tree.get(path)
         if resource is None:
             return _error(
@@ -168,15 +182,16 @@ def serve(device: SimulatedIdrac, host: str, port: int, certs: Path) -> Threadin
 def fleet(password: str | None = None) -> list[SimulatedIdrac]:
     """One server per generation and scenario of interest: healthy ones
     of each generation, and each fault on the generation it best shows."""
-    plan: list[tuple[Generation, str]] = [
-        ("idrac8", "healthy"),
-        ("idrac9", "healthy"),
-        ("idrac10", "healthy"),
-        ("idrac9", "drive_failed"),
-        ("idrac8", "drive_predicted"),
-        ("idrac10", "psu_failed"),
-        ("idrac9", "fan_warning"),
-        ("idrac10", "controller_critical"),
+    plan: list[tuple[Generation, str, bool]] = [
+        ("idrac8", "healthy", False),
+        ("idrac9", "healthy", True),
+        ("idrac10", "healthy", False),
+        ("idrac9", "drive_failed", False),
+        ("idrac8", "drive_predicted", False),
+        ("idrac10", "psu_failed", False),
+        ("idrac9", "fan_warning", False),
+        ("idrac10", "controller_critical", False),
+        ("idrac9", "enclosure_psu_failed", True),
     ]
     return [
         SimulatedIdrac(
@@ -185,8 +200,9 @@ def fleet(password: str | None = None) -> list[SimulatedIdrac]:
             password=password or secrets.token_urlsafe(12),
             name=f"sim{i + 1:02d}-{g}-{s.replace('_', '-')}",
             service_tag=f"SIM{i + 1:04d}",
+            enclosure=enclosure,
         )
-        for i, (g, s) in enumerate(plan)
+        for i, (g, s, enclosure) in enumerate(plan)
     ]
 
 
@@ -197,6 +213,7 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--fleet", action="store_true", help="Serve a fleet of devices.")
     parser.add_argument("--generation", choices=GENERATIONS, default="idrac9")
     parser.add_argument("--scenario", choices=sorted(SCENARIOS), default="healthy")
+    parser.add_argument("--enclosure", action="store_true", help="Cable an MD1400 to it.")
     parser.add_argument("--username", default="root")
     parser.add_argument("--password", help="Default: a random one, printed at start.")
     parser.add_argument(
@@ -216,6 +233,7 @@ def main(argv: list[str] | None = None) -> None:
                 args.scenario,
                 username=args.username,
                 password=args.password or secrets.token_urlsafe(12),
+                enclosure=args.enclosure,
             )
         ]
     )
